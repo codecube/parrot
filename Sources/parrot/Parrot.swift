@@ -78,9 +78,14 @@ struct Run: ParsableCommand {
         }
         let menuBar = MainActor.assumeIsolated {
             let bar = MenuBarController(models: ModelRegistry.all, currentModelID: chosenModel.id)
-            bar.onSelectModel = { picked in session.select(picked) }
+            // Both callbacks only ever fire on the main thread — menu actions
+            // and the session's own main-actor work — but neither closure type
+            // carries that isolation, so it's stated explicitly.
+            bar.onSelectModel = { picked in
+                MainActor.assumeIsolated { session.select(picked) }
+            }
             session.onStateChange = { [weak bar] state in
-                bar?.apply(state)
+                MainActor.assumeIsolated { bar?.apply(state) }
             }
             return bar
         }
@@ -101,7 +106,9 @@ struct Run: ParsableCommand {
                     }
                 case .released:
                     let samples = capture.stop()
-                    let transcriber = MainActor.assumeIsolated { () -> WhisperKitTranscriber in
+                    // Read the transcriber per capture rather than capturing
+                    // one: the model can change under us mid-session.
+                    let active = MainActor.assumeIsolated { () -> WhisperKitTranscriber in
                         overlay?.show(.transcribing)
                         menuBar.setTranscribing()
                         return session.transcriber
@@ -130,7 +137,7 @@ struct Run: ParsableCommand {
                     Task {
                         let started = Date()
                         do {
-                            let text = try await transcriber.transcribe(samples)
+                            let text = try await active.transcribe(samples)
                             let elapsed = Date().timeIntervalSince(started)
                             FileHandle.standardError.write(Data(
                                 String(format: "→ %.2fs · %@\n", elapsed, text).utf8
