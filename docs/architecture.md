@@ -6,13 +6,13 @@
 2. **Push-to-talk.** Hold Fn, speak, release — transcript appears at the cursor.
 3. **Minimal recording feedback.** A small floating pill at the bottom of the screen while recording, so the user knows the mic is hot. Click-through, borderless, hidden when idle.
 4. **On-device.** No network calls for transcription. Audio never leaves the machine.
-5. **Pluggable models.** Whisper out of the box; Parakeet (or future engines) via a JSON-driven registry.
+5. **Pluggable models.** Whisper out of the box, any WhisperKit-format model from Hugging Face via `parrot models add`, and Parakeet (or future engines) behind the same registry.
 6. **Native and lean.** One Swift Package executable target. No sidecar processes. No HTTP servers.
 
 ## Non-goals
 
 - Cross-platform (macOS only)
-- Menubar, dock icon, settings window, preferences UI
+- Dock icon, settings window, preferences UI (the menu bar item is the one exception: recording state and the model picker)
 - Cloud transcription providers
 - AI post-processing, summarization, agents
 - Speaker diarization, meeting recording, semantic search
@@ -69,9 +69,17 @@ Argument parsing (via `swift-argument-parser`), config loading, module wiring. C
 
 Subcommands:
 - `parrot` (default) — run the daemon
-- `parrot models list` — show registered models, mark which are downloaded
+- `parrot models list` — show registered models, marking the one in use and the ones downloaded
+- `parrot models use <id>` — pick the model to transcribe with
+- `parrot models add <hf-repo>` — register a model from Hugging Face
 - `parrot models download <id>` — pre-fetch a model
+- `parrot models remove <id>` — drop a model the user added
 - `parrot doctor` — check microphone and accessibility permissions, print remediation steps
+
+The commands are synchronous (`ParsableCommand`, not the async variant), so the
+few calls that need `await` — repo probes, downloads, warmup — go through a
+`Blocking` helper that runs them on a detached task and waits. All of them
+happen before `NSApp.run()`, on a thread with nothing else to do.
 
 ### `HotkeyMonitor`
 
@@ -126,29 +134,96 @@ This is the only reason the process needs an `NSApplication` run loop instead of
 
 ### `ModelRegistry`
 
-JSON-driven, mirrors OpenWhispr's pattern:
+Two sources, merged at call time:
 
 ```swift
 struct TranscriptionModel: Codable {
     let id: String              // "whisper-large-v3-turbo"
     let displayName: String
     let engine: Engine          // .whisperKit | .parakeet
+    let variant: String?        // model folder inside the repo
+    let repo: String?           // Hugging Face repo; nil = argmaxinc/whisperkit-coreml
+    let language: String?       // pinned decode language, nil = auto-detect
     let sizeMB: Int
-    let downloadURL: URL
     let languages: [String]
     let recommended: Bool
+    let builtIn: Bool
 }
 
 enum Engine: String, Codable { case whisperKit, parakeet }
 ```
 
-Backed by a bundled `models.json` resource. Adding a model = appending an entry. Adding an engine = one new `Transcriber` conformance + one entry in the `Engine` enum.
+The built-ins live in source rather than in a bundled `models.json`, so the
+executable stays a single file with no resource bundle beside it. User-added
+models come from `ModelStore` and shadow a built-in of the same id.
 
-The registry is the single source of truth for: download URLs, file names, sizes, recommended flags, what shows up in `parrot models list`.
+Adding a model = `parrot models add <hf-repo>`. Adding an engine = one new
+`Transcriber` conformance + one entry in the `Engine` enum.
+
+### `ModelStore`
+
+`~/Library/Application Support/parrot/models.json` — the models the user added
+and the one they picked:
+
+```json
+{
+  "selected": "whisper-base-pt",
+  "models": [
+    {
+      "id": "whisper-base-pt",
+      "displayName": "Whisper Base (Portuguese)",
+      "engine": "whisperKit",
+      "variant": "whisper-base-pt",
+      "repo": "yourname/whisper-base-pt-coreml",
+      "language": "pt",
+      "sizeMB": 145,
+      "languages": ["pt"],
+      "recommended": false,
+      "builtIn": false
+    }
+  ]
+}
+```
+
+Read on every command rather than cached, so a model added in one terminal is
+visible to a daemon already running in another. Decoding is tolerant of missing
+keys — a store written by an older parrot still loads.
+
+No token is ever written here. Private and gated repos read `HF_TOKEN` from the
+environment, which is also where swift-transformers looks.
+
+### `HuggingFaceRepo`
+
+`parrot models add` probes the Hub's tree API before writing anything:
+`GET /api/models/<repo>/tree/main?recursive=true`, grouped into variant folders,
+keeping the ones that hold `MelSpectrogram.mlmodelc`, `AudioEncoder.mlmodelc`
+and `TextDecoder.mlmodelc`.
+
+This is the whole reason the command isn't a one-liner. WhisperKit will happily
+download a repo of PyTorch weights and then fail at load time with an opaque
+CoreML error; most Whisper fine-tunes on the Hub are exactly that. Probing first
+turns a gigabyte-later failure into an immediate message naming the conversion
+tool.
 
 ### `ModelDownloader`
 
-On first selection (or via `parrot models download <id>`), downloads to `~/Library/Application Support/parrot/models/<engine>/<id>/`. Progress bar to stderr (using `\r` overwrites). Resumable, validates size. Refuses to start the daemon if the selected model isn't present.
+Wraps `WhisperKit.download` with a stderr progress bar (`\r` overwrites). Weights
+land in `~/Library/Application Support/parrot/models/<repo>/<variant>/` — the
+`models/<repo>` part is swift-transformers' own layout under the `downloadBase`
+we hand it, chosen so the tree reads naturally instead of defaulting to
+`~/Documents/huggingface`.
+
+A model is downloaded on first use if it isn't already on disk; `parrot models
+download <id>` just does it earlier.
+
+### `ModelSession`
+
+Owns the transcriber the daemon is currently using and swaps it out at runtime
+when the user picks a different model from the menu bar. The incoming model is
+downloaded and warmed up in the background and only adopted once it loads
+cleanly, so a hotkey press mid-switch still transcribes — with the outgoing
+model — and a model that fails to load leaves the daemon working. A successful
+switch is written back to `ModelStore`.
 
 ### `Config`
 
@@ -162,6 +237,10 @@ overlay = true          # show recording pill at bottom of screen
 ```
 
 CLI flags override the file. No settings UI; you edit the TOML.
+
+Not built yet. Today the only persisted setting is the model choice, which lives
+in `models.json` next to the added models — written by `parrot models use` and
+by picking a model from the menu bar, overridden for one run by `--model`.
 
 ## Permissions
 
@@ -182,15 +261,16 @@ This is a macOS platform behavior, not a parrot bug. `parrot doctor` will identi
 
 ## Models — what ships
 
-Initial registry:
-
 | Engine | Model | Size | Notes |
 |---|---|---|---|
-| WhisperKit | `whisper-base.en` | ~80 MB | Fast, English only, low resource |
-| WhisperKit | `whisper-large-v3-turbo` | ~800 MB | Recommended for daily use |
-| Parakeet | `parakeet-tdt-0.6b-v3` | ~600 MB | English, fastest on ANE |
+| WhisperKit | `whisper-base.en` | 145 MB | Default. Fast, English only |
+| WhisperKit | `whisper-small.en` | 488 MB | English, more accurate |
+| WhisperKit | `whisper-large-v3-turbo` | 1.6 GB | Multilingual |
+| Parakeet | `parakeet-tdt-0.6b-v3` | ~600 MB | Not shipped yet |
 
-Models live in `~/Library/Application Support/parrot/models/`. Not bundled — fetched on first selection or via `parrot models download`.
+Plus anything the user adds from Hugging Face — see [models.md](models.md).
+Models live in `~/Library/Application Support/parrot/models/`. Not bundled —
+fetched on first use or via `parrot models download`.
 
 ## Data flow, end-to-end
 
@@ -236,10 +316,14 @@ parrot/
       Transcriber.swift         # protocol
       WhisperKitTranscriber.swift
       ParakeetTranscriber.swift
+      ModelSession.swift        # active model, runtime switching
 
     Models/                     # registry + download pipeline
-      ModelRegistry.swift
-      ModelDownloader.swift
+      ModelRegistry.swift       # built-ins + user-added, merged
+      ModelStore.swift          # models.json: added models + selection
+      ModelPaths.swift          # support dir, download base, on-disk checks
+      ModelDownloader.swift     # WhisperKit.download + progress bar
+      HuggingFaceRepo.swift     # Hub tree probe for `models add`
       TranscriptionModel.swift  # Codable types
 
     Audio/
@@ -252,10 +336,9 @@ parrot/
     UI/
       RecordingOverlay.swift    # borderless NSWindow + SwiftUI pill
 
-  Resources/
-    models.json
   docs/
     architecture.md
+    models.md
   README.md
 ```
 

@@ -33,12 +33,38 @@ parrot setup                           # one-time setup: permissions + model dow
 parrot install --launch-at-login       # register a LaunchAgent (background daemon)
 parrot install --uninstall             # remove the LaunchAgent
 parrot doctor                          # check permissions + fn key setting
-parrot models list                     # list available models
+parrot models list                     # list models (● in use, ✓ downloaded)
+parrot models use <id>                 # choose the model to transcribe with
+parrot models add <hf-repo>            # add a model from Hugging Face
 parrot models download <id>            # pre-download a model
-parrot --model whisper-large-v3-turbo  # bigger, multilingual, slower first-run
+parrot models remove <id>              # drop a model you added
+parrot --model whisper-large-v3-turbo  # override the choice for one run
 parrot --hotkey right-option           # change the push-to-talk key
 parrot --no-overlay                    # disable the bottom-of-screen pill
 ```
+
+## Models
+
+parrot starts on `whisper-base.en` (145 MB, English). Switch models from the
+menu bar — click the bird, open **model**, pick one; it downloads and loads in
+the background and the choice sticks. Or from the terminal:
+
+```sh
+parrot models list
+parrot models use whisper-large-v3-turbo
+```
+
+Any Whisper model published on Hugging Face in WhisperKit's CoreML format can be
+added, including fine-tunes for a single language:
+
+```sh
+parrot models add yourname/whisper-base-pt-coreml --language pt --use
+```
+
+`--language pt` pins decoding to Portuguese, so a short clip can't be
+mis-detected as Spanish. Fine-tunes published as plain PyTorch weights (most of
+them) need a one-time conversion first — [docs/models.md](docs/models.md) covers
+that, plus where the weights live and how to remove them.
 
 ## Stack
 

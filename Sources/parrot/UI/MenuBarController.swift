@@ -4,25 +4,36 @@ import AppKit
 /// a glance and provides the only persistent control surface for the daemon
 /// (since we run as `.accessory` — no dock icon, no main window).
 @MainActor
-final class MenuBarController {
+final class MenuBarController: NSObject {
     private let statusItem: NSStatusItem
     private let modelLabel: NSMenuItem
     private let stateLabel: NSMenuItem
-    private let modelID: String
+    private let modelMenu = NSMenu()
+    private var models: [TranscriptionModel]
+    private var currentModelID: String
+    private var loadingModelID: String?
 
-    init(modelID: String) {
-        self.modelID = modelID
+    /// Called when the user picks a different model from the submenu.
+    var onSelectModel: ((TranscriptionModel) -> Void)?
+
+    init(models: [TranscriptionModel], currentModelID: String) {
+        self.models = models
+        self.currentModelID = currentModelID
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        self.stateLabel = NSMenuItem(title: "idle · hold fn to dictate", action: nil, keyEquivalent: "")
+        self.modelLabel = NSMenuItem(title: "model: \(currentModelID)", action: nil, keyEquivalent: "")
+        super.init()
 
         let menu = NSMenu()
         menu.autoenablesItems = false
 
-        stateLabel = NSMenuItem(title: "idle · hold fn to dictate", action: nil, keyEquivalent: "")
         stateLabel.isEnabled = false
         menu.addItem(stateLabel)
 
-        modelLabel = NSMenuItem(title: "model: \(modelID)", action: nil, keyEquivalent: "")
-        modelLabel.isEnabled = false
+        // The submenu is rebuilt on open, so a model added from another
+        // terminal shows up without restarting the daemon.
+        modelMenu.delegate = self
+        modelLabel.submenu = modelMenu
         menu.addItem(modelLabel)
 
         menu.addItem(.separator())
@@ -36,7 +47,8 @@ final class MenuBarController {
         menu.addItem(quit)
 
         statusItem.menu = menu
-        configureButton(recording: false)
+        configureButton()
+        rebuildModelMenu()
     }
 
     func setRecording(_ recording: Bool) {
@@ -47,7 +59,68 @@ final class MenuBarController {
         stateLabel.title = "transcribing…"
     }
 
-    private func configureButton(recording: Bool) {
+    /// Reflects a model switch driven from anywhere — the submenu, or a future
+    /// caller — including the intermediate download/load state.
+    func apply(_ state: ModelSession.State) {
+        switch state {
+        case .ready(let model):
+            currentModelID = model.id
+            loadingModelID = nil
+            modelLabel.title = "model: \(model.id)"
+        case .loading(let model):
+            loadingModelID = model.id
+            modelLabel.title = "model: \(model.id) — loading…"
+        case .failed(let model, _):
+            loadingModelID = nil
+            modelLabel.title = "model: \(model.id) failed to load"
+        }
+        rebuildModelMenu()
+    }
+
+    /// Rebuilt rather than mutated: the model list can grow while the daemon
+    /// runs (`parrot models add` in another terminal writes the same store).
+    func reloadModels(_ models: [TranscriptionModel]) {
+        self.models = models
+        rebuildModelMenu()
+    }
+
+    private func rebuildModelMenu() {
+        modelMenu.removeAllItems()
+        modelMenu.autoenablesItems = false
+
+        for model in models {
+            let item = NSMenuItem(
+                title: menuTitle(for: model),
+                action: #selector(modelClicked(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = model.id
+            item.state = model.id == currentModelID ? .on : .off
+            // Nothing to switch to while a switch is already running.
+            item.isEnabled = loadingModelID == nil
+            modelMenu.addItem(item)
+        }
+    }
+
+    private func menuTitle(for model: TranscriptionModel) -> String {
+        var title = model.displayName
+        if model.id == loadingModelID {
+            title += " — loading…"
+        } else if !ModelPaths.isDownloaded(model) {
+            title += " — not downloaded (\(model.sizeMB) MB)"
+        }
+        return title
+    }
+
+    @objc private func modelClicked(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let model = models.first(where: { $0.id == id })
+        else { return }
+        onSelectModel?(model)
+    }
+
+    private func configureButton() {
         guard let button = statusItem.button else { return }
         let image = Self.birdImage()
         image?.isTemplate = true
@@ -80,5 +153,12 @@ final class MenuBarController {
 
     @objc private func quitClicked() {
         NSApp.terminate(nil)
+    }
+}
+
+extension MenuBarController: NSMenuDelegate {
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === modelMenu else { return }
+        reloadModels(ModelRegistry.all)
     }
 }
